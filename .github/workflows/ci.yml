@@ -26,3 +26,7 @@ jobs:
           python3 -m unittest discover -s drills -p test_validate_plan.py
       - name: Drill evidence records (completeness, not judged)
         run: python3 -m unittest discover -s drills -p test_validate_record.py
+      - name: SDC, burn-in escape, and collective straggler chaos model
+        run: |
+          python3 -m unittest discover -s sdc_straggler -p 'test_*.py' -v
+          python3 -m sdc_straggler.cli demo > /dev/null
