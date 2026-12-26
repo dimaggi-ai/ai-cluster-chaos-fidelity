@@ -47,13 +47,17 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     ref = datetime.date(2026, 12, 26)
 
     if args.cmd == "compare":
-        out = compare_mitigation_profiles(fabric, args.accelerators, args.hours, reference_date=ref)
+        try:
+            out = compare_mitigation_profiles(fabric, args.accelerators, args.hours, reference_date=ref)
+        except ValueError as exc:
+            print(f"{parser.prog}: {exc}", file=sys.stderr)
+            return 2
         print(json.dumps(out, indent=2, allow_nan=False))
         return 0
 
     if args.cmd == "demo":
         cmp_res = compare_mitigation_profiles(fabric, 4096, 720.0, reference_date=ref)
-        gate = QuarantinePolicyGate()
+        gate = QuarantinePolicyGate(fabric_limits={fabric.fabric_id: (4096, 3840)})
         s_auto, r_auto = gate.submit(
             QuarantineProposal("q-small", "sdc-watcher", fabric.fabric_id, 16, 4096, 3840, 0.90, 0.98, "Verified periodic SDC on 2 nodes")
         )
