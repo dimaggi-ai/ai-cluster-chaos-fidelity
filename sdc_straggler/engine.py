@@ -5,50 +5,84 @@ degrade coherent-cluster goodput during large-scale distributed training, and ev
 screening, online sensing, localized step-recomputation, and policy-gated node quarantine.
 
 All fleet simulations are explicitly labelled `SIMULATED`; literature constants carry dated
-`EXTERNAL` provenance; tuning parameters carry explicit `ASSUMPTION` labels and ranges.
+`EXTERNAL` provenance; tuning and cross-population transfer parameters carry explicit
+`ASSUMPTION` labels and ranges.
 """
 
 from __future__ import annotations
 
+import copy
 import datetime
 import hashlib
 import json
 import math
+import re
 from dataclasses import dataclass
-from typing import Any, Dict, Iterable, List, Optional, Sequence, Tuple
+from typing import Any, Dict, Iterable, List, Optional, Sequence, Tuple, Union
 
-# Dated public empirical priors (EXTERNAL) — never modified silently by callers
-PUBLISHED_SDC_PRIORS: Dict[str, Dict[str, Any]] = {
+ALLOWED_EVIDENCE_CLASSES = frozenset({"EXTERNAL", "ASSUMPTION", "SIMULATED", "EMULATED-MEASURED"})
+
+DEFAULT_MIN_SCALE_UP_BW_GBPS_UNIDIRECTIONAL = 1600.0
+DEFAULT_MIN_SCALE_OUT_BW_GBPS = 100.0
+DEFAULT_MIN_AUTO_CONFIDENCE_LOW = 0.85
+
+_ISO_DATE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
+
+# Internal canonical empirical priors (EXTERNAL) — never returned directly without deepcopy
+_PUBLISHED_SDC_PRIORS: Dict[str, Dict[str, Any]] = {
     "aegis_online_sensing_overhead": {
         "value": 0.0086,
         "evidence_class": "EXTERNAL",
         "source": "AEGIS: Safeguarding LLM Training at Scale (USENIX OSDI 2026, 35M GPU-hours)",
+        "source_url": "https://www.usenix.org/conference/osdi26/presentation/lei",
+        "source_revision": "USENIX OSDI 2026 presentation listing",
         "as_of": "2026-06-01",
-        "note": "Two-stage cSensor-cVerifier online SDC detection overhead.",
+        "measured_population": "Observed runtime overhead fraction of two-stage cSensor-cVerifier online SDC detection.",
+        "note": "Directly supports modeled online sensing runtime overhead.",
     },
     "sdchunter_synthetic_burnin_escape_floor": {
         "value": 0.60,
         "evidence_class": "EXTERNAL",
         "source": "SDCHUNTER: Characterizing and Diagnosing SDC-Defective GPUs (USENIX OSDI 2026)",
+        "source_url": "https://www.usenix.org/conference/osdi26/presentation/zheng",
+        "source_revision": "USENIX OSDI 2026 presentation listing",
         "as_of": "2026-06-01",
-        "note": "Lower bound (>60%) of SDC-defective devices missed by synthetic microbenchmark burn-in.",
+        "measured_population": "Defective-device miss fraction (>60% of SDC-defective GPUs missed by synthetic microbenchmark burn-in), not a fleet event-rate multiplier.",
+        "note": "Lower bound on defective devices missed by synthetic burn-in; transfer to a fleet SDC event multiplier is tracked separately as an ASSUMPTION.",
     },
     "nan_inf_sdc_outcome_share": {
         "value": 0.0101,
         "evidence_class": "EXTERNAL",
-        "source": "The Anatomy of Silent Data Corruption: GPU Error Pattern Study (May 2026, 3M simulator hours)",
-        "as_of": "2026-05-01",
-        "note": "Share of SDC outcomes manifesting as NaN/Inf; ~99% evade NaN-only watchdogs.",
+        "source": "The Anatomy of Silent Data Corruption: GPU Error Pattern Study (arXiv:2605.04213v1, 3M simulator hours)",
+        "source_url": "https://arxiv.org/abs/2605.04213v1",
+        "source_revision": "v1 (submitted 2026-05-05)",
+        "as_of": "2026-05-05",
+        "measured_population": "Share of simulated GPU SDC outcomes manifesting as NaN/Inf (1.01%), not measured production fleet detector recall.",
+        "note": "External simulator outcome fraction; treating this outcome share as NaN-only watchdog fleet recall is tracked separately as an ASSUMPTION.",
     },
 }
 
-# Explicit modelling assumptions with sensitivity ranges (ASSUMPTION)
-MODEL_ASSUMPTIONS: Dict[str, Dict[str, Any]] = {
+# Internal canonical modelling and cross-population transfer assumptions (ASSUMPTION)
+_MODEL_ASSUMPTIONS: Dict[str, Dict[str, Any]] = {
+    "synthetic_burnin_event_escape_multiplier": {
+        "value": 0.60,
+        "range": [0.40, 0.85],
+        "evidence_class": "ASSUMPTION",
+        "derived_from_prior": "sdchunter_synthetic_burnin_escape_floor",
+        "note": "Assumed fleet SDC event-rate multiplier after synthetic microbenchmark burn-in, anchored to SDCHunter's >60% defective-device miss floor under an explicit uniform-event-per-defective-device transfer assumption.",
+    },
     "workload_replay_escape_rate": {
         "value": 0.12,
         "range": [0.05, 0.25],
         "evidence_class": "ASSUMPTION",
-        "note": "Residual defective-device escape rate after real-workload replay burn-in.",
+        "note": "Residual fleet SDC event-rate multiplier after real-workload replay burn-in.",
+    },
+    "nan_only_detector_recall": {
+        "value": 0.0101,
+        "range": [0.005, 0.05],
+        "evidence_class": "ASSUMPTION",
+        "derived_from_prior": "nan_inf_sdc_outcome_share",
+        "note": "Assumed production fleet recall for NaN-only watchdogs, anchored to the 1.01% simulated NaN/Inf SDC outcome share in arXiv:2605.04213v1 under an explicit transfer assumption.",
     },
     "online_csensor_detection_recall": {
         "value": 0.92,
@@ -76,7 +110,23 @@ MODEL_ASSUMPTIONS: Dict[str, Dict[str, Any]] = {
     },
 }
 
-_ISO_DATE_LEN = 10
+# Public read-only-by-isolation snapshots (mutating these never affects internal calculations)
+PUBLISHED_SDC_PRIORS: Dict[str, Dict[str, Any]] = copy.deepcopy(_PUBLISHED_SDC_PRIORS)
+MODEL_ASSUMPTIONS: Dict[str, Dict[str, Any]] = copy.deepcopy(_MODEL_ASSUMPTIONS)
+
+
+def _check_non_empty_str(name: str, value: Any, *, require_stripped: bool = False) -> str:
+    if not isinstance(value, str) or not value.strip():
+        raise ValueError(f"{name} must be a non-empty string, got {value!r}")
+    if require_stripped and value != value.strip():
+        raise ValueError(f"{name} must not have leading or trailing whitespace, got {value!r}")
+    return value
+
+
+def _check_positive_int(name: str, value: Any) -> int:
+    if type(value) is not int or value <= 0:
+        raise ValueError(f"{name} must be a positive integer, got {value!r}")
+    return value
 
 
 def _check_finite_positive(name: str, value: Any, allow_zero: bool = False) -> float:
@@ -91,9 +141,17 @@ def _check_finite_positive(name: str, value: Any, allow_zero: bool = False) -> f
     return float(value)
 
 
-def _check_iso_date(label: str, as_of: str, reference_date: Optional[datetime.date] = None) -> None:
-    if not isinstance(as_of, str) or len(as_of) != _ISO_DATE_LEN:
-        raise ValueError(f"{label}.as_of must be YYYY-MM-DD, got {as_of!r}")
+def _check_unit_interval(name: str, value: Any, *, allow_zero: bool = True) -> float:
+    val = _check_finite_positive(name, value, allow_zero=allow_zero)
+    if val > 1.0:
+        bound = "[0.0, 1.0]" if allow_zero else "(0.0, 1.0]"
+        raise ValueError(f"{name} must be in {bound}, got {value!r}")
+    return val
+
+
+def _check_iso_date(label: str, as_of: Any, reference_date: Optional[datetime.date] = None) -> None:
+    if not isinstance(as_of, str) or _ISO_DATE_RE.fullmatch(as_of) is None:
+        raise ValueError(f"{label}.as_of must be canonical YYYY-MM-DD, got {as_of!r}")
     try:
         parsed = datetime.date.fromisoformat(as_of)
     except ValueError as exc:
@@ -103,11 +161,18 @@ def _check_iso_date(label: str, as_of: str, reference_date: Optional[datetime.da
         raise ValueError(f"{label}.as_of ({as_of}) cannot be dated in the future relative to {ref.isoformat()}")
 
 
+def _check_evidence_class(label: str, evidence_class: Any) -> str:
+    if not isinstance(evidence_class, str) or evidence_class not in ALLOWED_EVIDENCE_CLASSES:
+        allowed = ", ".join(sorted(ALLOWED_EVIDENCE_CLASSES))
+        raise ValueError(f"{label}.evidence_class must be one of ({allowed}), got {evidence_class!r}")
+    return evidence_class
+
+
 @dataclass(frozen=True)
 class DatedValue:
-    """Numeric parameter with mandatory dated source provenance."""
+    """Numeric parameter with mandatory dated source provenance and evidence class."""
 
-    value: float
+    value: Union[int, float]
     source: str
     as_of: str
     evidence_class: str = "EXTERNAL"
@@ -129,54 +194,103 @@ class FabricProfile:
     storage_checkpoint_note: Optional[str] = None
 
 
+def _validate_dated_value(
+    label: str,
+    dv: Any,
+    *,
+    integer_only: bool = False,
+    reference_date: Optional[datetime.date] = None,
+) -> Union[int, float]:
+    if not isinstance(dv, DatedValue):
+        raise ValueError(f"Refused: {label} must be a DatedValue with provenance")
+    _check_non_empty_str(f"{label}.source", dv.source)
+    _check_evidence_class(label, dv.evidence_class)
+    _check_iso_date(label, dv.as_of, reference_date=reference_date)
+    if integer_only:
+        return _check_positive_int(label, dv.value)
+    return _check_finite_positive(label, dv.value)
+
+
 def validate_fabric_profile(
     profile: FabricProfile,
     requested_accelerators: int,
     require_checkpoint_storage: bool = True,
     reference_date: Optional[datetime.date] = None,
+    min_scale_up_bw_gbps_unidirectional: float = DEFAULT_MIN_SCALE_UP_BW_GBPS_UNIDIRECTIONAL,
+    min_scale_out_bw_gbps: float = DEFAULT_MIN_SCALE_OUT_BW_GBPS,
 ) -> None:
     """Fail-closed coherent-cluster fabric gate. Refuses raw-accelerator pooling across sites."""
-    if not profile.fabric_id or not isinstance(profile.fabric_id, str):
-        raise ValueError("fabric_id must be a non-empty string")
+    if not isinstance(profile, FabricProfile):
+        raise ValueError(f"Refused: profile must be a FabricProfile, got {type(profile).__name__}")
+    _check_non_empty_str("fabric_id", profile.fabric_id, require_stripped=True)
     if profile.single_coherent_site is not True:
         raise ValueError("Refused: multi-site inventory cannot be qualified as one coherent fabric")
-    if not profile.failure_domains or any(not str(d).strip() for d in profile.failure_domains):
-        raise ValueError("Refused: failure_domains must be non-empty")
 
-    for label, dv in (
-        ("scale_up_domain_size", profile.scale_up_domain_size),
-        ("scale_up_bw_gbps_unidirectional", profile.scale_up_bw_gbps_unidirectional),
-        ("scale_out_bw_gbps", profile.scale_out_bw_gbps),
-        ("scale_out_oversubscription", profile.scale_out_oversubscription),
-        ("max_accelerators_per_fabric", profile.max_accelerators_per_fabric),
+    if (
+        isinstance(profile.failure_domains, (str, bytes))
+        or not isinstance(profile.failure_domains, Sequence)
+        or len(profile.failure_domains) == 0
     ):
-        if not isinstance(dv, DatedValue):
-            raise ValueError(f"Refused: {label} must be a DatedValue with provenance")
-        if not dv.source or not dv.source.strip():
-            raise ValueError(f"Refused: {label} is missing source provenance")
-        _check_iso_date(label, dv.as_of, reference_date=reference_date)
-        _check_finite_positive(label, dv.value)
+        raise ValueError("Refused: failure_domains must be a non-empty sequence of non-empty strings")
+    for idx, dom in enumerate(profile.failure_domains):
+        if not isinstance(dom, str) or not dom.strip():
+            raise ValueError(f"Refused: failure_domains[{idx}] must be a non-empty string, got {dom!r}")
 
-    if profile.scale_out_oversubscription.value < 1.0:
+    domain_size = _validate_dated_value(
+        "scale_up_domain_size", profile.scale_up_domain_size, integer_only=True, reference_date=reference_date
+    )
+    scale_up_bw = _validate_dated_value(
+        "scale_up_bw_gbps_unidirectional",
+        profile.scale_up_bw_gbps_unidirectional,
+        integer_only=False,
+        reference_date=reference_date,
+    )
+    scale_out_bw = _validate_dated_value(
+        "scale_out_bw_gbps", profile.scale_out_bw_gbps, integer_only=False, reference_date=reference_date
+    )
+    oversub = _validate_dated_value(
+        "scale_out_oversubscription", profile.scale_out_oversubscription, integer_only=False, reference_date=reference_date
+    )
+    max_acc = _validate_dated_value(
+        "max_accelerators_per_fabric",
+        profile.max_accelerators_per_fabric,
+        integer_only=True,
+        reference_date=reference_date,
+    )
+
+    if domain_size > max_acc:
+        raise ValueError(
+            f"Refused: scale_up_domain_size ({domain_size}) cannot exceed max_accelerators_per_fabric ({max_acc})"
+        )
+    if oversub < 1.0:
         raise ValueError("scale_out_oversubscription must be >= 1.0")
 
+    min_su = _check_finite_positive("min_scale_up_bw_gbps_unidirectional", min_scale_up_bw_gbps_unidirectional)
+    min_so = _check_finite_positive("min_scale_out_bw_gbps", min_scale_out_bw_gbps)
+    if scale_up_bw < min_su:
+        raise ValueError(
+            f"Refused: scale_up_bw_gbps_unidirectional ({scale_up_bw} Gbps) is below workload qualification floor ({min_su} Gbps)"
+        )
+    if scale_out_bw < min_so:
+        raise ValueError(
+            f"Refused: scale_out_bw_gbps ({scale_out_bw} Gbps) is below workload qualification floor ({min_so} Gbps)"
+        )
+
     if profile.storage_checkpoint_gbps is None:
-        if not profile.storage_checkpoint_note or not profile.storage_checkpoint_note.strip():
+        if not isinstance(profile.storage_checkpoint_note, str) or not profile.storage_checkpoint_note.strip():
             raise ValueError("Refused: null storage_checkpoint_gbps requires an explanatory note")
         if require_checkpoint_storage:
             raise ValueError("Refused: checkpoint-sensitive training requires non-null storage_checkpoint_gbps")
     else:
-        if not profile.storage_checkpoint_gbps.source.strip():
-            raise ValueError("Refused: storage_checkpoint_gbps missing source provenance")
-        _check_iso_date("storage_checkpoint_gbps", profile.storage_checkpoint_gbps.as_of, reference_date=reference_date)
-        _check_finite_positive("storage_checkpoint_gbps", profile.storage_checkpoint_gbps.value)
+        _validate_dated_value(
+            "storage_checkpoint_gbps", profile.storage_checkpoint_gbps, integer_only=False, reference_date=reference_date
+        )
 
-    if isinstance(requested_accelerators, bool) or not isinstance(requested_accelerators, int) or requested_accelerators <= 0:
-        raise ValueError(f"requested_accelerators must be a positive integer, got {requested_accelerators!r}")
-    if requested_accelerators > int(profile.max_accelerators_per_fabric.value):
+    req_acc = _check_positive_int("requested_accelerators", requested_accelerators)
+    if req_acc > max_acc:
         raise ValueError(
-            f"Refused: requested {requested_accelerators} accelerators exceeds single-fabric ceiling "
-            f"{int(profile.max_accelerators_per_fabric.value)} for {profile.fabric_id}"
+            f"Refused: requested {req_acc} accelerators exceeds single-fabric ceiling "
+            f"{max_acc} for {profile.fabric_id}"
         )
 
 
@@ -200,7 +314,10 @@ class SdcChaosResult:
     expected_sdc_events: float
     detected_sdc_events: float
     undetected_sdc_events: float
-    cost_per_useful_accelerator_hour: float
+    cost_per_useful_accelerator_hour: Optional[float]
+    zero_useful_output_reason: Optional[str] = None
+    min_scale_up_bw_gbps_unidirectional: float = DEFAULT_MIN_SCALE_UP_BW_GBPS_UNIDIRECTIONAL
+    min_scale_out_bw_gbps: float = DEFAULT_MIN_SCALE_OUT_BW_GBPS
     evidence_class: str = "SIMULATED"
 
     def to_dict(self) -> Dict[str, Any]:
@@ -223,7 +340,17 @@ class SdcChaosResult:
             "expected_sdc_events": round(self.expected_sdc_events, 4),
             "detected_sdc_events": round(self.detected_sdc_events, 4),
             "undetected_sdc_events": round(self.undetected_sdc_events, 4),
-            "cost_per_useful_accelerator_hour": round(self.cost_per_useful_accelerator_hour, 4),
+            "cost_per_useful_accelerator_hour": (
+                round(self.cost_per_useful_accelerator_hour, 4)
+                if self.cost_per_useful_accelerator_hour is not None
+                else None
+            ),
+            "zero_useful_output_reason": self.zero_useful_output_reason,
+            "bandwidth_qualification": {
+                "min_scale_up_bw_gbps_unidirectional": self.min_scale_up_bw_gbps_unidirectional,
+                "min_scale_out_bw_gbps": self.min_scale_out_bw_gbps,
+                "scale_up_bw_model": "workload_adequacy_gate_only_not_linearly_scaled_above_floor",
+            },
         }
 
 
@@ -238,9 +365,18 @@ def simulate_sdc_straggler_campaign(
     detection_mode: str = "online_csensor_cverifier",  # nan_only | online_csensor_cverifier
     recovery_mode: str = "localized_step_recompute",  # global_checkpoint | localized_step_recompute
     reference_date: Optional[datetime.date] = None,
+    min_scale_up_bw_gbps_unidirectional: float = DEFAULT_MIN_SCALE_UP_BW_GBPS_UNIDIRECTIONAL,
+    min_scale_out_bw_gbps: float = DEFAULT_MIN_SCALE_OUT_BW_GBPS,
 ) -> SdcChaosResult:
     """Simulate coherent-cluster goodput under SDC, burn-in escapes, and collective stragglers."""
-    validate_fabric_profile(profile, accelerators, require_checkpoint_storage=True, reference_date=reference_date)
+    validate_fabric_profile(
+        profile,
+        accelerators,
+        require_checkpoint_storage=True,
+        reference_date=reference_date,
+        min_scale_up_bw_gbps_unidirectional=min_scale_up_bw_gbps_unidirectional,
+        min_scale_out_bw_gbps=min_scale_out_bw_gbps,
+    )
     run_h = _check_finite_positive("run_hours", run_hours)
     sdc_rate = _check_finite_positive("base_sdc_events_per_10k_gpu_hours", base_sdc_events_per_10k_gpu_hours, allow_zero=True)
     strag_rate = _check_finite_positive("straggler_rate_per_10k_gpu_hours", straggler_rate_per_10k_gpu_hours, allow_zero=True)
@@ -249,28 +385,28 @@ def simulate_sdc_straggler_campaign(
     if screening_mode == "none":
         escape_multiplier = 1.0
     elif screening_mode == "synthetic_burnin":
-        escape_multiplier = PUBLISHED_SDC_PRIORS["sdchunter_synthetic_burnin_escape_floor"]["value"]
+        escape_multiplier = float(_MODEL_ASSUMPTIONS["synthetic_burnin_event_escape_multiplier"]["value"])
     elif screening_mode == "workload_replay":
-        escape_multiplier = MODEL_ASSUMPTIONS["workload_replay_escape_rate"]["value"]
+        escape_multiplier = float(_MODEL_ASSUMPTIONS["workload_replay_escape_rate"]["value"])
     else:
         raise ValueError(f"Unsupported screening_mode: {screening_mode!r}")
 
     if detection_mode == "nan_only":
-        detection_recall = PUBLISHED_SDC_PRIORS["nan_inf_sdc_outcome_share"]["value"]
+        detection_recall = float(_MODEL_ASSUMPTIONS["nan_only_detector_recall"]["value"])
         sensing_overhead_frac = 0.0
     elif detection_mode == "online_csensor_cverifier":
-        detection_recall = MODEL_ASSUMPTIONS["online_csensor_detection_recall"]["value"]
-        sensing_overhead_frac = PUBLISHED_SDC_PRIORS["aegis_online_sensing_overhead"]["value"]
+        detection_recall = float(_MODEL_ASSUMPTIONS["online_csensor_detection_recall"]["value"])
+        sensing_overhead_frac = float(_PUBLISHED_SDC_PRIORS["aegis_online_sensing_overhead"]["value"])
     else:
         raise ValueError(f"Unsupported detection_mode: {detection_mode!r}")
 
     if recovery_mode == "global_checkpoint":
         # Scales inversely with checkpoint storage bandwidth (400 GB/s baseline -> 3200 Gbps)
-        ckpt_gbps = profile.storage_checkpoint_gbps.value if profile.storage_checkpoint_gbps else 3200.0
+        ckpt_gbps = float(profile.storage_checkpoint_gbps.value) if profile.storage_checkpoint_gbps else 3200.0
         bw_factor = max(0.5, min(4.0, 3200.0 / ckpt_gbps))
-        rollback_wall_h = MODEL_ASSUMPTIONS["global_checkpoint_rollback_hours_per_event"]["value"] * bw_factor
+        rollback_wall_h = float(_MODEL_ASSUMPTIONS["global_checkpoint_rollback_hours_per_event"]["value"]) * bw_factor
     elif recovery_mode == "localized_step_recompute":
-        rollback_wall_h = MODEL_ASSUMPTIONS["localized_recompute_hours_per_event"]["value"]
+        rollback_wall_h = float(_MODEL_ASSUMPTIONS["localized_recompute_hours_per_event"]["value"])
     else:
         raise ValueError(f"Unsupported recovery_mode: {recovery_mode!r}")
 
@@ -281,26 +417,31 @@ def simulate_sdc_straggler_campaign(
 
     sensing_overhead_h = raw_acc_h * sensing_overhead_frac
     recovery_rollback_h = detected_sdc * rollback_wall_h * float(accelerators)
-    poisoned_wall_h = MODEL_ASSUMPTIONS["undetected_sdc_poisoned_hours"]["value"]
+    poisoned_wall_h = float(_MODEL_ASSUMPTIONS["undetected_sdc_poisoned_hours"]["value"])
     undetected_poisoned_h = min(raw_acc_h, undetected_sdc * poisoned_wall_h * float(accelerators))
 
-    # Collective straggler tail amplification driven by scale-out oversubscription & bandwidth
-    oversub = profile.scale_out_oversubscription.value
-    so_bw = profile.scale_out_bw_gbps.value
-    # Higher oversubscription & lower scale-out BW amplify synchronous barrier stalls
+    # Collective straggler tail amplification driven by scale-out oversubscription & bandwidth.
+    # Scale-up bandwidth is enforced via the workload adequacy gate above (not linearly scaled once adequate).
+    oversub = float(profile.scale_out_oversubscription.value)
+    so_bw = float(profile.scale_out_bw_gbps.value)
     fabric_amp = oversub * max(0.5, 400.0 / so_bw)
-    # Multi-domain penalty when job spans multiple scale-up domains
-    domains_spanned = max(1.0, math.ceil(accelerators / profile.scale_up_domain_size.value))
-    domain_coupling = 1.0 + 0.08 * math.log2(domains_spanned)
+    domains_spanned = max(1, math.ceil(accelerators / int(profile.scale_up_domain_size.value)))
+    domain_coupling = 1.0 + 0.08 * math.log2(float(domains_spanned))
     expected_straggler_events = (raw_acc_h / 10_000.0) * strag_rate
-    # Each straggler episode stalls the synchronous collective for ~0.04 wall-hours * fabric_amp * domain_coupling
     straggler_tax_h = expected_straggler_events * 0.04 * fabric_amp * domain_coupling * float(accelerators)
 
-    total_loss_h = min(raw_acc_h, sensing_overhead_h + recovery_rollback_h + undetected_poisoned_h + straggler_tax_h)
+    unclipped_loss_h = sensing_overhead_h + recovery_rollback_h + undetected_poisoned_h + straggler_tax_h
+    total_loss_h = min(raw_acc_h, unclipped_loss_h)
     useful_acc_h = max(0.0, raw_acc_h - total_loss_h)
     goodput = useful_acc_h / raw_acc_h if raw_acc_h > 0 else 0.0
     total_cost = raw_acc_h * unit_cost
-    cost_per_useful = (total_cost / useful_acc_h) if useful_acc_h > 0 else math.inf
+
+    if useful_acc_h > 0.0:
+        cost_per_useful: Optional[float] = total_cost / useful_acc_h
+        zero_reason: Optional[str] = None
+    else:
+        cost_per_useful = None
+        zero_reason = "simulated_losses_exhausted_raw_accelerator_hours"
 
     return SdcChaosResult(
         fabric_id=profile.fabric_id,
@@ -320,6 +461,9 @@ def simulate_sdc_straggler_campaign(
         detected_sdc_events=detected_sdc,
         undetected_sdc_events=undetected_sdc,
         cost_per_useful_accelerator_hour=cost_per_useful,
+        zero_useful_output_reason=zero_reason,
+        min_scale_up_bw_gbps_unidirectional=float(min_scale_up_bw_gbps_unidirectional),
+        min_scale_out_bw_gbps=float(min_scale_out_bw_gbps),
     )
 
 
@@ -328,6 +472,8 @@ def compare_mitigation_profiles(
     accelerators: int,
     run_hours: float,
     reference_date: Optional[datetime.date] = None,
+    min_scale_up_bw_gbps_unidirectional: float = DEFAULT_MIN_SCALE_UP_BW_GBPS_UNIDIRECTIONAL,
+    min_scale_out_bw_gbps: float = DEFAULT_MIN_SCALE_OUT_BW_GBPS,
 ) -> Dict[str, Any]:
     """Compare naive synthetic burn-in + NaN-only baseline against replay + online cSensor + localized recompute."""
     baseline = simulate_sdc_straggler_campaign(
@@ -338,6 +484,8 @@ def compare_mitigation_profiles(
         detection_mode="nan_only",
         recovery_mode="global_checkpoint",
         reference_date=reference_date,
+        min_scale_up_bw_gbps_unidirectional=min_scale_up_bw_gbps_unidirectional,
+        min_scale_out_bw_gbps=min_scale_out_bw_gbps,
     )
     hardened = simulate_sdc_straggler_campaign(
         profile=profile,
@@ -347,6 +495,8 @@ def compare_mitigation_profiles(
         detection_mode="online_csensor_cverifier",
         recovery_mode="localized_step_recompute",
         reference_date=reference_date,
+        min_scale_up_bw_gbps_unidirectional=min_scale_up_bw_gbps_unidirectional,
+        min_scale_out_bw_gbps=min_scale_out_bw_gbps,
     )
     return {
         "schema_version": "sdc-mitigation-comparison/v1",
@@ -355,9 +505,54 @@ def compare_mitigation_profiles(
         "hardened": hardened.to_dict(),
         "recovered_useful_accelerator_hours": round(hardened.useful_accelerator_hours - baseline.useful_accelerator_hours, 2),
         "goodput_gain_pp": round((hardened.effective_goodput_ratio - baseline.effective_goodput_ratio) * 100.0, 3),
-        "priors": PUBLISHED_SDC_PRIORS,
-        "assumptions": MODEL_ASSUMPTIONS,
+        "priors": copy.deepcopy(_PUBLISHED_SDC_PRIORS),
+        "assumptions": copy.deepcopy(_MODEL_ASSUMPTIONS),
     }
+
+
+def _validate_quarantine_proposal(proposal: Any) -> Dict[str, Any]:
+    """Validate all fields and ordering of a QuarantineProposal; return canonical immutable payload dict."""
+    if not isinstance(proposal, QuarantineProposal):
+        raise ValueError(f"proposal must be a QuarantineProposal, got {type(proposal).__name__}")
+    proposal_id = _check_non_empty_str("proposal_id", proposal.proposal_id, require_stripped=True)
+    proposing_agent = _check_non_empty_str("proposing_agent", proposal.proposing_agent, require_stripped=True)
+    fabric_id = _check_non_empty_str("fabric_id", proposal.fabric_id, require_stripped=True)
+    reason = _check_non_empty_str("reason", proposal.reason)
+
+    suspect = _check_positive_int("suspect_accelerators", proposal.suspect_accelerators)
+    total = _check_positive_int("total_fabric_accelerators", proposal.total_fabric_accelerators)
+    min_gang = _check_positive_int("min_gang_accelerators", proposal.min_gang_accelerators)
+
+    if suspect > total:
+        raise ValueError(
+            f"suspect_accelerators ({suspect}) cannot exceed total_fabric_accelerators ({total})"
+        )
+    if min_gang > total:
+        raise ValueError(
+            f"min_gang_accelerators ({min_gang}) cannot exceed total_fabric_accelerators ({total})"
+        )
+
+    conf_low = _check_unit_interval("confidence_low", proposal.confidence_low, allow_zero=True)
+    conf_high = _check_unit_interval("confidence_high", proposal.confidence_high, allow_zero=True)
+    if conf_low > conf_high:
+        raise ValueError(f"confidence_low ({conf_low}) cannot exceed confidence_high ({conf_high})")
+
+    return {
+        "proposal_id": proposal_id,
+        "proposing_agent": proposing_agent,
+        "fabric_id": fabric_id,
+        "suspect_accelerators": suspect,
+        "total_fabric_accelerators": total,
+        "min_gang_accelerators": min_gang,
+        "confidence_low": conf_low,
+        "confidence_high": conf_high,
+        "reason": reason,
+    }
+
+
+def _canonical_payload_sha256(payload: Dict[str, Any]) -> str:
+    canonical = json.dumps(payload, sort_keys=True, separators=(",", ":"), allow_nan=False)
+    return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
 
 
 @dataclass(frozen=True)
@@ -374,6 +569,9 @@ class QuarantineProposal:
     confidence_high: float
     reason: str
 
+    def __post_init__(self) -> None:
+        _validate_quarantine_proposal(self)
+
 
 class QuarantinePolicyGate:
     """Fail-closed Tool Guard gate for autonomous vs human-escalated node quarantine."""
@@ -383,73 +581,198 @@ class QuarantinePolicyGate:
         human_approvers: Iterable[str] = ("dimaggi-cto", "site-reliability-lead"),
         max_auto_drain_fraction: float = 0.02,
     ) -> None:
-        self._human_approvers = frozenset(h.strip() for h in human_approvers if h and h.strip())
-        self._max_auto_drain_fraction = _check_finite_positive("max_auto_drain_fraction", max_auto_drain_fraction)
+        if isinstance(human_approvers, (str, bytes)):
+            raise ValueError("human_approvers must be an iterable of approver names, not a string")
+        cleaned_approvers: List[str] = []
+        for h in human_approvers:
+            cleaned_approvers.append(_check_non_empty_str("human_approver", h, require_stripped=True))
+        if not cleaned_approvers:
+            raise ValueError("human_approvers must contain at least one authorized human approver")
+        self._human_approvers = frozenset(cleaned_approvers)
+        self._max_auto_drain_fraction = _check_unit_interval(
+            "max_auto_drain_fraction", max_auto_drain_fraction, allow_zero=False
+        )
+        self._min_auto_confidence_low = DEFAULT_MIN_AUTO_CONFIDENCE_LOW
         self._proposals: Dict[str, QuarantineProposal] = {}
+        self._canonical_payloads: Dict[str, Dict[str, Any]] = {}
         self._statuses: Dict[str, str] = {}
+        self._reasons: Dict[str, str] = {}
         self._audit: List[Dict[str, Any]] = []
         self._prev_hash = "0" * 64
 
+    def audit_log(self) -> List[Dict[str, Any]]:
+        """Return an isolated deep copy of the hash-chained audit trail."""
+        return copy.deepcopy(self._audit)
+
     def _append_audit(self, event: str, payload: Dict[str, Any]) -> Dict[str, Any]:
-        body = {"seq": len(self._audit) + 1, "event": event, "payload": payload}
-        canonical = json.dumps(body, sort_keys=True, separators=(",", ":"))
+        body = {"seq": len(self._audit) + 1, "event": event, "payload": copy.deepcopy(payload)}
+        canonical = json.dumps(body, sort_keys=True, separators=(",", ":"), allow_nan=False)
         digest = hashlib.sha256((self._prev_hash + canonical).encode("utf-8")).hexdigest()
         rec = {**body, "prev_hash": self._prev_hash, "event_hash": digest}
         self._prev_hash = digest
         self._audit.append(rec)
-        return rec
+        return copy.deepcopy(rec)
+
+    def _audit_context(
+        self,
+        canonical_payload: Dict[str, Any],
+        decision_basis: str,
+        **extra: Any,
+    ) -> Dict[str, Any]:
+        ctx: Dict[str, Any] = {
+            "proposal_id": canonical_payload["proposal_id"],
+            "proposing_agent": canonical_payload["proposing_agent"],
+            "fabric_id": canonical_payload["fabric_id"],
+            "suspect_accelerators": canonical_payload["suspect_accelerators"],
+            "total_fabric_accelerators": canonical_payload["total_fabric_accelerators"],
+            "min_gang_accelerators": canonical_payload["min_gang_accelerators"],
+            "confidence_low": canonical_payload["confidence_low"],
+            "confidence_high": canonical_payload["confidence_high"],
+            "reason": canonical_payload["reason"],
+            "canonical_request_sha256": _canonical_payload_sha256(canonical_payload),
+            "policy_max_auto_drain_fraction": self._max_auto_drain_fraction,
+            "policy_min_auto_confidence_low": self._min_auto_confidence_low,
+            "decision_basis": decision_basis,
+        }
+        ctx.update(extra)
+        return ctx
 
     def submit(self, proposal: QuarantineProposal) -> Tuple[str, str]:
         """Evaluate quarantine proposal fail-closed. Returns `(status, reason)`."""
-        for name, val in (
-            ("confidence_low", proposal.confidence_low),
-            ("confidence_high", proposal.confidence_high),
-        ):
-            _check_finite_positive(name, val, allow_zero=True)
-        if proposal.confidence_low > proposal.confidence_high or proposal.confidence_high > 1.0:
-            self._append_audit("refused_invalid_bounds", {"proposal_id": proposal.proposal_id})
-            return ("refused", "invalid_confidence_bounds")
-        if (
-            isinstance(proposal.suspect_accelerators, bool)
-            or proposal.suspect_accelerators <= 0
-            or proposal.total_fabric_accelerators <= 0
-            or proposal.suspect_accelerators > proposal.total_fabric_accelerators
-        ):
-            self._append_audit("refused_invalid_counts", {"proposal_id": proposal.proposal_id})
-            return ("refused", "invalid_accelerator_counts")
+        canonical = _validate_quarantine_proposal(proposal)
+        pid = canonical["proposal_id"]
 
-        remaining = proposal.total_fabric_accelerators - proposal.suspect_accelerators
-        if remaining < proposal.min_gang_accelerators:
-            self._proposals[proposal.proposal_id] = proposal
-            self._statuses[proposal.proposal_id] = "escalated_human"
-            self._append_audit("escalated_below_min_gang", {"proposal_id": proposal.proposal_id, "remaining": remaining})
-            return ("escalated_human", "drain_would_breach_min_gang_accelerators")
+        if pid in self._canonical_payloads:
+            existing = self._canonical_payloads[pid]
+            if canonical != existing:
+                self._append_audit(
+                    "refused_conflicting_proposal_id",
+                    self._audit_context(
+                        canonical,
+                        decision_basis="conflicting_reuse_of_existing_proposal_id",
+                        existing_status=self._statuses[pid],
+                        existing_request_sha256=_canonical_payload_sha256(existing),
+                    ),
+                )
+                raise ValueError(
+                    f"Refused: proposal_id {pid!r} is already bound to a different immutable proposal payload"
+                )
+            existing_status = self._statuses[pid]
+            existing_reason = self._reasons[pid]
+            self._append_audit(
+                "idempotent_resubmit",
+                self._audit_context(
+                    canonical,
+                    decision_basis="identical_immutable_payload_replay",
+                    existing_status=existing_status,
+                ),
+            )
+            return (existing_status, existing_reason)
 
-        drain_frac = proposal.suspect_accelerators / float(proposal.total_fabric_accelerators)
-        self._proposals[proposal.proposal_id] = proposal
-        if drain_frac <= self._max_auto_drain_fraction and proposal.confidence_low >= 0.85:
-            self._statuses[proposal.proposal_id] = "bounded_auto_approved"
-            self._append_audit("bounded_auto_approved", {"proposal_id": proposal.proposal_id, "drain_frac": round(drain_frac, 4)})
-            return ("bounded_auto_approved", "within_bounded_auto_drain_guardrail")
+        remaining = canonical["total_fabric_accelerators"] - canonical["suspect_accelerators"]
+        drain_frac = canonical["suspect_accelerators"] / float(canonical["total_fabric_accelerators"])
 
-        self._statuses[proposal.proposal_id] = "escalated_human"
-        self._append_audit("escalated_blast_radius", {"proposal_id": proposal.proposal_id, "drain_frac": round(drain_frac, 4)})
-        return ("escalated_human", "exceeds_auto_drain_fraction_or_confidence_floor")
+        self._proposals[pid] = proposal
+        self._canonical_payloads[pid] = canonical
+
+        if remaining < canonical["min_gang_accelerators"]:
+            status = "escalated_human"
+            reason = "drain_would_breach_min_gang_accelerators"
+            self._statuses[pid] = status
+            self._reasons[pid] = reason
+            self._append_audit(
+                "escalated_below_min_gang",
+                self._audit_context(
+                    canonical,
+                    decision_basis="remaining_accelerators_below_min_gang_accelerators",
+                    remaining_accelerators=remaining,
+                    drain_fraction=round(drain_frac, 6),
+                ),
+            )
+            return (status, reason)
+
+        if drain_frac <= self._max_auto_drain_fraction and canonical["confidence_low"] >= self._min_auto_confidence_low:
+            status = "bounded_auto_approved"
+            reason = "within_bounded_auto_drain_guardrail"
+            self._statuses[pid] = status
+            self._reasons[pid] = reason
+            self._append_audit(
+                "bounded_auto_approved",
+                self._audit_context(
+                    canonical,
+                    decision_basis="within_max_auto_drain_fraction_and_confidence_floor_and_min_gang",
+                    remaining_accelerators=remaining,
+                    drain_fraction=round(drain_frac, 6),
+                ),
+            )
+            return (status, reason)
+
+        status = "escalated_human"
+        reason = "exceeds_auto_drain_fraction_or_confidence_floor"
+        self._statuses[pid] = status
+        self._reasons[pid] = reason
+        self._append_audit(
+            "escalated_blast_radius",
+            self._audit_context(
+                canonical,
+                decision_basis="exceeds_max_auto_drain_fraction_or_below_confidence_floor",
+                remaining_accelerators=remaining,
+                drain_fraction=round(drain_frac, 6),
+            ),
+        )
+        return (status, reason)
 
     def approve_escalated(self, proposal_id: str, approver: str) -> Tuple[bool, str]:
         """Approve an escalated quarantine proposal; refuses self-approval and non-human actors."""
-        if proposal_id not in self._proposals:
-            self._append_audit("approve_refused_unknown", {"proposal_id": proposal_id, "approver": approver})
+        if not isinstance(proposal_id, str) or not proposal_id.strip() or proposal_id not in self._proposals:
+            self._append_audit(
+                "approve_refused_unknown",
+                {
+                    "proposal_id": proposal_id if isinstance(proposal_id, str) else repr(proposal_id),
+                    "approver": approver if isinstance(approver, str) else repr(approver),
+                    "policy_max_auto_drain_fraction": self._max_auto_drain_fraction,
+                    "policy_min_auto_confidence_low": self._min_auto_confidence_low,
+                    "decision_basis": "unknown_proposal_id",
+                },
+            )
             return (False, "unknown_proposal")
+
+        canonical = self._canonical_payloads[proposal_id]
         prop = self._proposals[proposal_id]
-        if self._statuses.get(proposal_id) != "escalated_human":
-            self._append_audit("approve_refused_state", {"proposal_id": proposal_id, "status": self._statuses.get(proposal_id)})
+        current_status = self._statuses.get(proposal_id)
+        if current_status != "escalated_human":
+            self._append_audit(
+                "approve_refused_state",
+                self._audit_context(
+                    canonical,
+                    decision_basis="proposal_not_in_escalated_human_state",
+                    approver=approver if isinstance(approver, str) else repr(approver),
+                    current_status=current_status,
+                ),
+            )
             return (False, "proposal_not_escalated")
-        if approver == prop.proposing_agent or approver not in self._human_approvers:
-            self._append_audit("approve_refused_actor", {"proposal_id": proposal_id, "approver": approver})
+
+        if not isinstance(approver, str) or approver == prop.proposing_agent or approver not in self._human_approvers:
+            self._append_audit(
+                "approve_refused_actor",
+                self._audit_context(
+                    canonical,
+                    decision_basis="approver_is_proposer_or_not_authorized_human",
+                    approver=approver if isinstance(approver, str) else repr(approver),
+                ),
+            )
             return (False, "approver_not_authorized_human")
+
         self._statuses[proposal_id] = "human_approved"
-        self._append_audit("human_approved", {"proposal_id": proposal_id, "approver": approver})
+        self._reasons[proposal_id] = "approved"
+        self._append_audit(
+            "human_approved",
+            self._audit_context(
+                canonical,
+                decision_basis="authorized_human_approved_escalated_proposal",
+                approver=approver,
+            ),
+        )
         return (True, "approved")
 
     def verify_audit_chain(self) -> bool:
@@ -458,7 +781,7 @@ class QuarantinePolicyGate:
             if rec.get("prev_hash") != prev:
                 return False
             body = {k: v for k, v in rec.items() if k not in ("prev_hash", "event_hash")}
-            canonical = json.dumps(body, sort_keys=True, separators=(",", ":"))
+            canonical = json.dumps(body, sort_keys=True, separators=(",", ":"), allow_nan=False)
             if rec.get("event_hash") != hashlib.sha256((prev + canonical).encode("utf-8")).hexdigest():
                 return False
             prev = rec["event_hash"]

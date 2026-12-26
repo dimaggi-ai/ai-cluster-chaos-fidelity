@@ -22,9 +22,9 @@ def default_coherent_fabric() -> FabricProfile:
     return FabricProfile(
         fabric_id="site-a-hgx-ib-ndr-16k",
         single_coherent_site=True,
-        scale_up_domain_size=DatedValue(8, "Public 8-way NVSwitch server datasheet", "2026-01-15"),
-        scale_up_bw_gbps_unidirectional=DatedValue(3600.0, "Public 900 GB/s bidirectional NVLink datasheet", "2026-01-15"),
-        scale_out_bw_gbps=DatedValue(400.0, "Public 400G InfiniBand NDR HCA spec", "2026-01-15"),
+        scale_up_domain_size=DatedValue(8, "Public 8-way NVSwitch server datasheet", "2026-01-15", "EXTERNAL"),
+        scale_up_bw_gbps_unidirectional=DatedValue(3600.0, "Public 900 GB/s bidirectional NVLink datasheet", "2026-01-15", "EXTERNAL"),
+        scale_out_bw_gbps=DatedValue(400.0, "Public 400G InfiniBand NDR HCA spec", "2026-01-15", "EXTERNAL"),
         scale_out_oversubscription=DatedValue(1.0, "Non-blocking rail-optimized fat-tree assumption", "2026-06-01", "ASSUMPTION"),
         max_accelerators_per_fabric=DatedValue(16384, "Single-site 3-tier NDR fat-tree ceiling", "2026-06-01", "ASSUMPTION"),
         storage_checkpoint_gbps=DatedValue(3200.0, "Parallel NVMe tier-1 checkpoint bandwidth assumption", "2026-06-01", "ASSUMPTION"),
@@ -48,7 +48,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
 
     if args.cmd == "compare":
         out = compare_mitigation_profiles(fabric, args.accelerators, args.hours, reference_date=ref)
-        print(json.dumps(out, indent=2))
+        print(json.dumps(out, indent=2, allow_nan=False))
         return 0
 
     if args.cmd == "demo":
@@ -68,7 +68,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                 "audit_chain_valid": gate.verify_audit_chain(),
             },
         }
-        print(json.dumps(out, indent=2))
+        print(json.dumps(out, indent=2, allow_nan=False))
         return 0 if gate.verify_audit_chain() else 1
 
     return 2

@@ -30,3 +30,4 @@ jobs:
         run: |
           python3 -m unittest discover -s sdc_straggler -p 'test_*.py' -v
           python3 -m sdc_straggler.cli demo > /dev/null
+          python3 -m sdc_straggler.cli compare --accelerators 16384 --hours 720 > /dev/null
