@@ -500,7 +500,7 @@ def main(argv: list[str]) -> int:
         print(__doc__.strip(), file=sys.stderr)
         return 2
     reports = [validate_path(a) for a in argv]
-    print(json.dumps({"report_version": REPORT_VERSION, "reports": reports}, indent=2, sort_keys=True))
+    print(json.dumps({"report_version": REPORT_VERSION, "reports": reports}, indent=2, sort_keys=True, allow_nan=False))
     return 0 if all(r["status"] == VALID for r in reports) else 1
 
 
