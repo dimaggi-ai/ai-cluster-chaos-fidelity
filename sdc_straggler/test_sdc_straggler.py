@@ -10,6 +10,7 @@ import math
 import threading
 import unittest
 from contextlib import redirect_stderr, redirect_stdout
+from dataclasses import replace
 from decimal import Decimal
 
 from sdc_straggler.cli import default_coherent_fabric, main as cli_main
@@ -206,7 +207,7 @@ class TestSdcStraggler(unittest.TestCase):
         self.assertEqual(gate_bypass.audit_log(), [])
 
         # Invalid human_approvers configuration refused
-        for bad_approvers in ("dimaggi-cto", (), ("",), ("  ",)):
+        for bad_approvers in ("operator", None, ("",), ("  ",)):
             with self.subTest(bad_approvers=bad_approvers):
                 with self.assertRaises(ValueError):
                     QuarantinePolicyGate(human_approvers=bad_approvers)  # type: ignore[arg-type]
@@ -226,7 +227,7 @@ class TestSdcStraggler(unittest.TestCase):
         with self.assertRaises(ValueError):
             gate.submit(p_conflict)
 
-        # State remains escalated_human, not overwritten to bounded_auto_approved; authorized human can still approve
+        # The original proposal remains escalated and the minimum gang still applies.
         self.assertEqual(gate._statuses["q"], "escalated_human")
         self.assertTrue(gate.verify_audit_chain())
         self.assertEqual(gate.audit_log()[-1]["event"], "refused_conflicting_proposal_id")
@@ -291,8 +292,10 @@ class TestSdcStraggler(unittest.TestCase):
             parsed_4k["baseline"]["cost_per_useful_accelerator_hour"],
         )
 
-        # 16384 x 720: baseline hits zero useful output -> cost is None (JSON null) with explicit reason
-        cmp_16k = compare_mitigation_profiles(fabric, 16384, 720.0, reference_date=REF_DATE)
+        # Extreme straggler rate exhausts the baseline. Never divide by zero.
+        cmp_16k = compare_mitigation_profiles(
+            fabric, 16384, 720.0, straggler_rate_per_10k_gpu_hours=5.0, reference_date=REF_DATE
+        )
         raw_16k = json.dumps(cmp_16k, allow_nan=False)
         parsed_16k = json.loads(raw_16k)
         self.assertEqual(parsed_16k["baseline"]["useful_accelerator_hours"], 0.0)
@@ -312,6 +315,71 @@ class TestSdcStraggler(unittest.TestCase):
             # Re-serialize strictly to guarantee no NaN/Infinity survived
             json.dumps(payload, allow_nan=False)
             self.assertEqual(payload["baseline"]["accelerators"], int(acc))
+
+    def test_campaign_regressions_against_independent_time_integration(self) -> None:
+        # Reference values from midpoint integration of pointwise coverage over the
+        # campaign (120,000 intervals), with the other wall-time taxes added separately.
+        for count, hours, baseline, hardened, gain_pp in (
+            (16384, 1, 15039.70, 15514.42, 2.897),
+            (16384, 24, 165490.34, 367077.13, 51.266),
+            (16384, 720, 2470841.44, 10916910.84, 71.598),
+            (4096, 24, 78517.38, 96124.11, 17.910),
+            (4096, 720, 2057984.87, 2877692.77, 27.795),
+        ):
+            with self.subTest(count=count, hours=hours):
+                out = compare_mitigation_profiles(default_coherent_fabric(), count, hours, reference_date=REF_DATE)
+                self.assertEqual(out["baseline"]["useful_accelerator_hours"], baseline)
+                self.assertEqual(out["hardened"]["useful_accelerator_hours"], hardened)
+                self.assertEqual(out["goodput_gain_pp"], gain_pp)
+                for name, modes in (
+                    ("baseline", ("synthetic_burnin", "nan_only", "global_checkpoint")),
+                    ("hardened", ("workload_replay", "online_csensor_cverifier", "localized_step_recompute")),
+                ):
+                    self.assertEqual(
+                        tuple(out[name][k] for k in ("screening_mode", "detection_mode", "recovery_mode")), modes
+                    )
+
+    def test_coverage_at_zero_rare_arrivals_and_window_boundary(self) -> None:
+        def poisoned(hours: float, rate: float) -> float:
+            r = simulate_sdc_straggler_campaign(
+                default_coherent_fabric(), 4096, hours, reference_date=REF_DATE,
+                screening_mode="none", detection_mode="nan_only", base_sdc_events_per_10k_gpu_hours=rate,
+            )
+            return r.undetected_poisoned_hours / r.raw_accelerator_hours
+
+        self.assertEqual(poisoned(18, 0), 0)
+        # At very low rate, nearly all events are isolated. Mean duration is half
+        # the run before the window limit, and 18 - 18²/(2T) in longer runs.
+        tiny = 1e-18
+        per_hour = 4096 * tiny / 10000 * (1 - 0.0101)
+        for hours, duration in ((1, 0.5), (18, 9), (36, 13.5)):
+            self.assertAlmostEqual(poisoned(hours, tiny) / per_hour, duration, places=12)
+        # One expected arrival by the cutoff gives integral 1/e.
+        rate = 10000 / (4096 * 18 * (1 - 0.0101))
+        self.assertAlmostEqual(poisoned(18, rate), 1 / math.e, places=14)
+        self.assertAlmostEqual(poisoned(36, rate), 0.5, places=14)
+
+    def test_labeled_assumptions_and_bandwidth_saturation(self) -> None:
+        fabric = default_coherent_fabric()
+        report = compare_mitigation_profiles(fabric, 4096, 720, reference_date=REF_DATE)
+        for key, value in (("checkpoint_reference_gbps", 3200), ("scale_out_reference_gbps", 400),
+                           ("straggler_penalty_per_domain_doubling", 0.08), ("straggler_hours_per_event", 0.04)):
+            assumption = report["assumptions"][key]
+            self.assertEqual(assumption["value"], value)
+            self.assertEqual(assumption["evidence_class"], "ASSUMPTION")
+            low, high = assumption["range"]
+            self.assertLess(low, value)
+            self.assertGreater(high, value)
+        for bw, expected_tax in ((200, 58175.33), (400, 29087.67), (800, 14543.83), (1600, 14543.83)):
+            profile = replace(fabric, scale_out_bw_gbps=replace(fabric.scale_out_bw_gbps, value=bw))
+            result = compare_mitigation_profiles(profile, 4096, 720, reference_date=REF_DATE)
+            self.assertEqual(result["baseline"]["straggler_collective_tax_hours"], expected_tax)
+        for bw, multiplier in ((400, 4), (800, 4), (1600, 2), (3200, 1), (6400, 0.5), (12800, 0.5)):
+            profile = replace(fabric, storage_checkpoint_gbps=DatedValue(bw, "test", "2026-01-01", "ASSUMPTION"))
+            result = simulate_sdc_straggler_campaign(
+                profile, 4096, 720, recovery_mode="global_checkpoint", reference_date=REF_DATE,
+            )
+            self.assertAlmostEqual(result.recovery_rollback_hours, result.detected_sdc_events * 1.25 * multiplier * 4096)
 
     def test_as_sdc_4_fabric_shape_and_bandwidth_adequacy_gate(self) -> None:
         base = default_coherent_fabric()
@@ -388,6 +456,10 @@ class TestSdcStraggler(unittest.TestCase):
     def test_as_sdc_6_strict_iso_dates_evidence_classes_and_source_revisions(self) -> None:
         base = default_coherent_fabric()
 
+        for invalid in ("", 0, False, "2026-12-26", datetime.datetime(2026, 12, 26)):
+            with self.subTest(reference_date=invalid), self.assertRaisesRegex(ValueError, "reference_date"):
+                validate_fabric_profile(base, 4096, reference_date=invalid)
+
         # Non-canonical dates (including Python 3.11 week-date 2026-W23-1) refused
         for bad_date in ("2026-W23-1", "20260601", "2026-6-1", "2026-02-30", "", "2026/01/15"):
             with self.subTest(bad_date=bad_date):
@@ -457,7 +529,7 @@ class TestSdcStraggler(unittest.TestCase):
         self.assertLess(r_ov.useful_accelerator_hours, r_nb.useful_accelerator_hours)
 
     def test_quarantine_gate_refuses_nan_self_approval_and_min_gang_breach(self) -> None:
-        gate = QuarantinePolicyGate(fabric_limits={"fab-1": (4096, 3840)})
+        gate = QuarantinePolicyGate(human_approvers=("operator", "agent-a"), fabric_limits={"fab-1": (4096, 3840)})
 
         # NaN confidence rejected
         with self.assertRaises(ValueError):
@@ -467,15 +539,52 @@ class TestSdcStraggler(unittest.TestCase):
         st1, _ = gate.submit(QuarantineProposal("q-ok", "agent-a", "fab-1", 16, 4096, 3840, 0.90, 0.98, "verified"))
         self.assertEqual(st1, "bounded_auto_approved")
 
-        # Large drain breaching min_gang escalates to human; self-approval refused; authorized human succeeds
+        # A gang breach escalates but cannot be approved while it remains infeasible.
         st2, r2 = gate.submit(QuarantineProposal("q-big", "agent-a", "fab-1", 512, 4096, 3840, 0.95, 0.99, "rail fault"))
         self.assertEqual(st2, "escalated_human")
         self.assertIn("min_gang", r2)
         ok_self, _ = gate.approve_escalated("q-big", "agent-a")
         self.assertFalse(ok_self)
-        ok_human, _ = gate.approve_escalated("q-big", "dimaggi-cto")
-        self.assertTrue(ok_human)
+        self.assertEqual(gate.approve_escalated("q-big", "operator"), (False, r2))
         self.assertTrue(gate.verify_audit_chain())
+
+    def test_approval_requires_explicit_list_and_one_pending_decision(self) -> None:
+        limits = {"f": (100, 10)}
+        # Even two approvals would fit the gang limit, so only the state
+        # check prevents a second decision here.
+        proposal = QuarantineProposal("a", "watcher", "f", 25, 100, 10, .95, .99, "fault")
+        implicit = QuarantinePolicyGate(fabric_limits=limits)
+        self.assertEqual(implicit.submit(proposal)[0], "escalated_human")
+        for name in ("site-reliability-lead", "dimaggi-cto", "operator"):
+            self.assertEqual(implicit.approve_escalated("a", name), (False, "approver_not_authorized_human"))
+        gate = QuarantinePolicyGate(human_approvers=("operator",), fabric_limits=limits)
+        self.assertEqual(gate.submit(proposal)[0], "escalated_human")
+        self.assertEqual(gate.approve_escalated("a", "unlisted"), (False, "approver_not_authorized_human"))
+        self.assertEqual(gate.approve_escalated("a", "operator"), (True, "approved"))
+        self.assertEqual(gate.approve_escalated("a", "operator"), (False, "proposal_not_escalated"))
+        self.assertEqual(gate.submit(proposal), ("human_approved", "approved"))
+        self.assertEqual(gate.audit_log()[-1]["payload"]["cumulative_approved_accelerators"], 25)
+
+    def test_auto_drains_count_toward_gang_and_respect_confidence_boundary(self) -> None:
+        gate = QuarantinePolicyGate(max_auto_drain_fraction=0.2, fabric_limits={"f": (100, 90)})
+        q = QuarantineProposal("a", "watcher", "f", 5, 100, 90, 0.85, .99, "fault")
+        low = replace(q, proposal_id="low", confidence_low=math.nextafter(0.85, 0.0))
+        self.assertEqual(gate.submit(low)[0], "escalated_human")
+        self.assertEqual(gate.submit(q)[0], "bounded_auto_approved")
+        self.assertEqual(gate.submit(replace(q, proposal_id="b"))[0], "bounded_auto_approved")
+        self.assertEqual(gate.audit_log()[-1]["payload"]["cumulative_approved_accelerators"], 10)
+        self.assertEqual(gate.submit(replace(q, proposal_id="c")), (
+            "escalated_human", "drain_would_breach_min_gang_accelerators"
+        ))
+
+    def test_audit_chain_detects_broken_link_or_altered_last_event(self) -> None:
+        for field in ("prev_hash", "event_hash"):
+            gate = QuarantinePolicyGate(fabric_limits={"f": (100, 90)})
+            for name in ("a", "b"):
+                gate.submit(QuarantineProposal(name, "watcher", "f", 1, 100, 90, .95, .99, "fault"))
+            self.assertTrue(gate.verify_audit_chain())
+            gate._audit[-1][field] = "0" * 64
+            self.assertFalse(gate.verify_audit_chain())
 
     def test_cli_demo_exits_zero_with_strict_json(self) -> None:
         buf = io.StringIO()
@@ -625,14 +734,16 @@ class TestSdcStraggler(unittest.TestCase):
     def test_stale_human_approval_no_overbooking_and_immutable_proposer_check(self) -> None:
         gate = QuarantinePolicyGate(
             human_approvers=("approver-a", "approver-b"), max_auto_drain_fraction=0.02,
-            fabric_limits={"fab-ov": (4096, 3840), "fab-immut": (4096, 3840)},
+            fabric_limits={"fab-ov": (4096, 1000), "fab-immut": (4096, 3840)},
         )
-        st1, r1 = gate.submit(QuarantineProposal("ov-1", "agent-a", "fab-ov", 3000, 4096, 3840, 0.95, 0.99, "rail-1"))
-        st2, r2 = gate.submit(QuarantineProposal("ov-2", "agent-a", "fab-ov", 2000, 4096, 3840, 0.95, 0.99, "rail-2"))
+        first = QuarantineProposal("ov-1", "agent-a", "fab-ov", 3000, 4096, 1000, 0.95, 0.99, "rail-1")
+        second = replace(first, proposal_id="ov-2", suspect_accelerators=2000)
+        st1, r1 = gate.submit(first)
+        st2, r2 = gate.submit(second)
         self.assertEqual(st1, "escalated_human")
-        self.assertEqual(r1, "drain_would_breach_min_gang_accelerators")
+        self.assertEqual(r1, "exceeds_auto_drain_fraction_or_confidence_floor")
         self.assertEqual(st2, "escalated_human")
-        self.assertEqual(r2, "drain_would_breach_min_gang_accelerators")
+        self.assertEqual(r2, r1)
 
         # First human approval succeeds; stale second human approval exceeding physical total is refused
         self.assertEqual(gate.approve_escalated("ov-1", "approver-a"), (True, "approved"))
@@ -643,14 +754,19 @@ class TestSdcStraggler(unittest.TestCase):
         self.assertEqual(gate.audit_log()[-1]["event"], "approve_refused_exceeds_total")
         self.assertEqual(gate._statuses["ov-2"], "escalated_human")
 
-        # Exact remaining capacity (1096 -> cumulative 4096) may still be human-approved
-        st3, _ = gate.submit(QuarantineProposal("ov-3", "agent-a", "fab-ov", 1096, 4096, 3840, 0.95, 0.99, "rail-3"))
+        # A fresh impossible request is rejected without recording negative capacity.
+        with self.assertRaisesRegex(ValueError, "remaining fabric capacity"):
+            gate.submit(replace(second, proposal_id="impossible"))
+        self.assertEqual(gate.audit_log()[-1]["payload"]["remaining_capacity_accelerators"], 1096)
+
+        # Exactly the minimum may remain after human approval.
+        st3, _ = gate.submit(replace(first, proposal_id="ov-3", suspect_accelerators=96))
         self.assertEqual(st3, "escalated_human")
         self.assertEqual(gate.approve_escalated("ov-3", "approver-a"), (True, "approved"))
-        self.assertEqual(gate.audit_log()[-1]["payload"]["cumulative_approved_accelerators"], 4096)
+        self.assertEqual(gate.audit_log()[-1]["payload"]["cumulative_approved_accelerators"], 3096)
 
         # Immutable proposer check uses canonical payload, not mutable external proposal reference
-        prop = QuarantineProposal("immut-1", "approver-a", "fab-immut", 512, 4096, 3840, 0.95, 0.99, "fault")
+        prop = QuarantineProposal("immut-1", "approver-a", "fab-immut", 128, 4096, 3840, 0.95, 0.99, "fault")
         st_im, _ = gate.submit(prop)
         self.assertEqual(st_im, "escalated_human")
         object.__setattr__(prop, "proposing_agent", "spoofed-agent")
@@ -697,12 +813,12 @@ class TestSdcStraggler(unittest.TestCase):
 
         gate_ap = QuarantinePolicyGate(
             human_approvers=("approver-a",), max_auto_drain_fraction=0.02,
-            fabric_limits={"fab-ap": (4096, 3840)},
+            fabric_limits={"fab-ap": (100, 90)},
         )
         n_approvals = 8
         for i in range(n_approvals):
             st, _ = gate_ap.submit(
-                QuarantineProposal(f"conc-ap-{i}", "agent-a", "fab-ap", 1000, 4096, 3840, 0.95, 0.99, "rail fault")
+                QuarantineProposal(f"conc-ap-{i}", "agent-a", "fab-ap", 8, 100, 90, 0.95, 0.99, "rail fault")
             )
             self.assertEqual(st, "escalated_human")
 
@@ -730,14 +846,14 @@ class TestSdcStraggler(unittest.TestCase):
 
         self.assertEqual(ap_errors, [])
         self.assertEqual(len(ap_results), n_approvals)
-        self.assertEqual(sum(1 for ok, _ in ap_results if ok), 4)
+        self.assertEqual(sum(1 for ok, _ in ap_results if ok), 1)
         self.assertEqual(
-            sum(1 for ok, r in ap_results if not ok and r == "cumulative_drain_exceeds_total_fabric_accelerators"),
-            4,
+            sum(1 for ok, r in ap_results if not ok and r == "drain_would_breach_min_gang_accelerators"),
+            n_approvals - 1,
         )
         self.assertTrue(gate_ap.verify_audit_chain())
         approved_events = [r for r in gate_ap.audit_log() if r["event"] == "human_approved"]
-        self.assertEqual(max(r["payload"]["cumulative_approved_accelerators"] for r in approved_events), 4000)
+        self.assertEqual(max(r["payload"]["cumulative_approved_accelerators"] for r in approved_events), 8)
 
     def test_reproducibility_scenario_rates_in_to_dict_and_override_rates(self) -> None:
         fabric = default_coherent_fabric()

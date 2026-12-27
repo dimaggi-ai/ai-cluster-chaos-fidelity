@@ -57,7 +57,9 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
 
     if args.cmd == "demo":
         cmp_res = compare_mitigation_profiles(fabric, 4096, 720.0, reference_date=ref)
-        gate = QuarantinePolicyGate(fabric_limits={fabric.fabric_id: (4096, 3840)})
+        gate = QuarantinePolicyGate(
+            human_approvers=("demo-operator",), fabric_limits={fabric.fabric_id: (4096, 3840)}
+        )
         s_auto, r_auto = gate.submit(
             QuarantineProposal("q-small", "sdc-watcher", fabric.fabric_id, 16, 4096, 3840, 0.90, 0.98, "Verified periodic SDC on 2 nodes")
         )

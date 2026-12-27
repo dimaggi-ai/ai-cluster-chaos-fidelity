@@ -117,7 +117,34 @@ _MODEL_ASSUMPTIONS: Dict[str, Dict[str, Any]] = {
         "value": 18.0,
         "range": [6.0, 48.0],
         "evidence_class": "ASSUMPTION",
-        "note": "Training hours wasted before an undetected silent corruption is discovered via eval/loss divergence.",
+        "note": "Fixed window per undetected Poisson arrival. Only the union inside the campaign is charged.",
+    },
+    "checkpoint_reference_gbps": {
+        "value": 3200.0,
+        "range": [1600.0, 6400.0],
+        "factor_min": 0.5,
+        "factor_max": 4.0,
+        "evidence_class": "ASSUMPTION",
+        "note": "Rollback multiplier = reference / checkpoint Gbps, clipped to the stated factor bounds.",
+    },
+    "scale_out_reference_gbps": {
+        "value": 400.0,
+        "range": [200.0, 800.0],
+        "factor_min": 0.5,
+        "evidence_class": "ASSUMPTION",
+        "note": "Collective multiplier = reference / scale-out Gbps with a floor before oversubscription.",
+    },
+    "straggler_penalty_per_domain_doubling": {
+        "value": 0.08,
+        "range": [0.04, 0.16],
+        "evidence_class": "ASSUMPTION",
+        "note": "Additive increase to the collective multiplier per doubling of scale-up domains.",
+    },
+    "straggler_hours_per_event": {
+        "value": 0.04,
+        "range": [0.02, 0.08],
+        "evidence_class": "ASSUMPTION",
+        "note": "Cluster wall-hours per event before bandwidth, oversubscription and domain multipliers.",
     },
 }
 
@@ -190,7 +217,9 @@ def _check_iso_date(label: str, as_of: Any, reference_date: Optional[datetime.da
         parsed = datetime.date.fromisoformat(as_of)
     except ValueError as exc:
         raise ValueError(f"{label}.as_of is not a valid ISO calendar date: {as_of!r}") from exc
-    ref = reference_date or datetime.date.today()
+    if reference_date is not None and type(reference_date) is not datetime.date:
+        raise ValueError("reference_date must be a calendar date or None")
+    ref = datetime.date.today() if reference_date is None else reference_date
     if parsed > ref:
         raise ValueError(f"{label}.as_of ({as_of}) cannot be dated in the future relative to {ref.isoformat()}")
 
@@ -417,6 +446,23 @@ class SdcChaosResult:
         }
 
 
+def _poisoned_share(expected_undetected: float, run_hours: float, window_hours: float) -> float:
+    """Mean fraction covered by at least one loss window in a clean-start campaign.
+
+    At time t, the probability of coverage is 1 - exp(-rate * min(t, window)).
+    Average over the initial ramp and the constant remainder separately.
+    """
+    ramp = min(run_hours, window_hours) / run_hours
+    x = expected_undetected * ramp
+    covered = -math.expm1(-x)
+    if x < 0.001:
+        # Avoid cancellation in 1 - covered / x. This also handles zero rate.
+        ramp_mean = x * (1/2 - x * (1/6 - x * (1/24 - x * (1/120 - x/720))))
+    else:
+        ramp_mean = 1.0 - covered / x
+    return ramp * ramp_mean + (1.0 - ramp) * covered
+
+
 def simulate_sdc_straggler_campaign(
     profile: FabricProfile,
     accelerators: int,
@@ -483,9 +529,10 @@ def simulate_sdc_straggler_campaign(
         raise ValueError(f"Unsupported detection_mode: {detection_mode!r}")
 
     if recovery_mode == "global_checkpoint":
-        # Scales inversely with checkpoint storage bandwidth (400 GB/s baseline -> 3200 Gbps)
-        ckpt_gbps = float(profile.storage_checkpoint_gbps.value) if profile.storage_checkpoint_gbps else 3200.0
-        bw_factor = max(0.5, min(4.0, 3200.0 / ckpt_gbps))
+        checkpoint = _MODEL_ASSUMPTIONS["checkpoint_reference_gbps"]
+        assert profile.storage_checkpoint_gbps is not None  # Required by validate_fabric_profile.
+        ckpt_gbps = float(profile.storage_checkpoint_gbps.value)
+        bw_factor = max(checkpoint["factor_min"], min(checkpoint["factor_max"], checkpoint["value"] / ckpt_gbps))
         rollback_wall_h = float(_MODEL_ASSUMPTIONS["global_checkpoint_rollback_hours_per_event"]["value"]) * bw_factor
     elif recovery_mode == "localized_step_recompute":
         rollback_wall_h = float(_MODEL_ASSUMPTIONS["localized_recompute_hours_per_event"]["value"])
@@ -496,28 +543,32 @@ def simulate_sdc_straggler_campaign(
     if not math.isfinite(raw_acc_h) or round(raw_acc_h, 2) <= 0.0:
         raise ValueError("raw_accelerator_hours must serialize as a finite positive value")
     expected_sdc = (raw_acc_h / 10_000.0) * sdc_rate * escape_multiplier
+    if not math.isfinite(expected_sdc):
+        raise ValueError("expected_sdc_events must be finite")
     detected_sdc = expected_sdc * detection_recall
     undetected_sdc = expected_sdc * (1.0 - detection_recall)
 
     sensing_overhead_h = raw_acc_h * sensing_overhead_frac
     recovery_rollback_h = detected_sdc * rollback_wall_h * float(accelerators)
     poisoned_wall_h = float(_MODEL_ASSUMPTIONS["undetected_sdc_poisoned_hours"]["value"])
-    poisoned_loss_h = undetected_sdc * poisoned_wall_h * float(accelerators)
-    undetected_poisoned_h = min(raw_acc_h, poisoned_loss_h)
+    undetected_poisoned_h = raw_acc_h * _poisoned_share(undetected_sdc, run_h, poisoned_wall_h)
 
     # Collective straggler tail amplification driven by scale-out oversubscription & bandwidth.
     # Scale-up bandwidth is enforced via the workload adequacy gate above (not linearly scaled once adequate).
     oversub = float(profile.scale_out_oversubscription.value)
     so_bw = float(profile.scale_out_bw_gbps.value)
-    fabric_amp = oversub * max(0.5, 400.0 / so_bw)
+    scale_out = _MODEL_ASSUMPTIONS["scale_out_reference_gbps"]
+    fabric_amp = oversub * max(scale_out["factor_min"], scale_out["value"] / so_bw)
     domains_spanned = max(1, math.ceil(accelerators / int(profile.scale_up_domain_size.value)))
-    domain_coupling = 1.0 + 0.08 * math.log2(float(domains_spanned))
+    per_doubling = _MODEL_ASSUMPTIONS["straggler_penalty_per_domain_doubling"]["value"]
+    domain_coupling = 1.0 + per_doubling * math.log2(float(domains_spanned))
     expected_straggler_events = (raw_acc_h / 10_000.0) * strag_rate
-    straggler_tax_h = expected_straggler_events * 0.04 * fabric_amp * domain_coupling * float(accelerators)
+    event_hours = _MODEL_ASSUMPTIONS["straggler_hours_per_event"]["value"]
+    straggler_tax_h = expected_straggler_events * event_hours * fabric_amp * domain_coupling * float(accelerators)
 
     unclipped_loss_h = sensing_overhead_h + recovery_rollback_h + undetected_poisoned_h + straggler_tax_h
     total_cost = raw_acc_h * unit_cost
-    if not all(math.isfinite(x) for x in (poisoned_loss_h, unclipped_loss_h, total_cost)):
+    if not all(math.isfinite(x) for x in (unclipped_loss_h, total_cost)):
         raise ValueError("campaign losses and total cost must be finite")
     total_loss_h = min(raw_acc_h, unclipped_loss_h)
     useful_acc_h = max(0.0, raw_acc_h - total_loss_h)
@@ -688,18 +739,16 @@ class QuarantinePolicyGate:
 
     def __init__(
         self,
-        human_approvers: Iterable[str] = ("dimaggi-cto", "site-reliability-lead"),
+        human_approvers: Iterable[str] = (),
         max_auto_drain_fraction: Union[int, float, Decimal] = 0.02,
         *,
         fabric_limits: Optional[Mapping[str, Tuple[int, int]]] = None,
     ) -> None:
-        if isinstance(human_approvers, (str, bytes)):
+        if not isinstance(human_approvers, Iterable) or isinstance(human_approvers, (str, bytes)):
             raise ValueError("human_approvers must be an iterable of approver names, not a string")
         cleaned_approvers: List[str] = []
         for h in human_approvers:
             cleaned_approvers.append(_check_non_empty_str("human_approver", h, require_stripped=True))
-        if not cleaned_approvers:
-            raise ValueError("human_approvers must contain at least one authorized human approver")
         self._human_approvers = frozenset(cleaned_approvers)
         max_frac_float, max_frac_exact = _parse_exact_positive_unit_fraction(
             "max_auto_drain_fraction", max_auto_drain_fraction
@@ -837,6 +886,18 @@ class QuarantinePolicyGate:
 
             candidate_cumulative = prior_approved + suspect
             remaining = total - candidate_cumulative
+            if remaining < 0:
+                self._append_audit(
+                    "refused_exceeds_total",
+                    self._audit_context(
+                        canonical,
+                        decision_basis="cumulative_drain_would_exceed_total_fabric_accelerators",
+                        cumulative_approved_accelerators=prior_approved,
+                        candidate_cumulative_accelerators=candidate_cumulative,
+                        remaining_capacity_accelerators=total - prior_approved,
+                    ),
+                )
+                raise ValueError("Refused: drain exceeds remaining fabric capacity")
             proposal_frac = Fraction(suspect, total)
             cumulative_frac = Fraction(candidate_cumulative, total)
 
@@ -906,7 +967,7 @@ class QuarantinePolicyGate:
             return (status, reason)
 
     def approve_escalated(self, proposal_id: str, approver: str) -> Tuple[bool, str]:
-        """Approve an escalated quarantine proposal; refuses self-approval, non-human actors, and overbooking."""
+        """Simulate approval by a distinct, explicitly listed name within the current gang limit."""
         with self._lock:
             if (
                 not isinstance(proposal_id, str)
@@ -978,6 +1039,19 @@ class QuarantinePolicyGate:
                 return (False, "cumulative_drain_exceeds_total_fabric_accelerators")
 
             remaining = total - candidate_cumulative
+            if remaining < canonical["min_gang_accelerators"]:
+                self._append_audit(
+                    "approve_refused_below_min_gang",
+                    self._audit_context(
+                        canonical,
+                        decision_basis="remaining_accelerators_below_min_gang_accelerators",
+                        approver=approver,
+                        cumulative_approved_accelerators=prior_approved,
+                        candidate_cumulative_accelerators=candidate_cumulative,
+                        remaining_accelerators=remaining,
+                    ),
+                )
+                return (False, "drain_would_breach_min_gang_accelerators")
             proposal_frac = Fraction(suspect, total)
             cumulative_frac = Fraction(candidate_cumulative, total)
 
