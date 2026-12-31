@@ -15,6 +15,7 @@ from decimal import Decimal
 
 from sdc_straggler.cli import default_coherent_fabric, main as cli_main
 from sdc_straggler.engine import (
+    _base_rate_sensitivity,
     ALLOWED_EVIDENCE_CLASSES,
     MODEL_ASSUMPTIONS,
     PUBLISHED_SDC_PRIORS,
@@ -380,6 +381,54 @@ class TestSdcStraggler(unittest.TestCase):
                 profile, 4096, 720, recovery_mode="global_checkpoint", reference_date=REF_DATE,
             )
             self.assertAlmostEqual(result.recovery_rollback_hours, result.detected_sdc_events * 1.25 * multiplier * 4096)
+
+    def test_base_rate_is_sourced_and_reported_at_both_ends(self) -> None:
+        fabric = default_coherent_fabric()
+        for accelerators, hours, gains in (
+            (4096, 720.0, (1.286, 27.795, 47.858)),
+            (16384, 1.0, (-0.615, 2.897, 6.464)),
+            (16384, 24.0, (4.440, 51.266, 69.759)),
+            (16384, 720.0, (7.440, 71.598, 88.068)),
+        ):
+            report = compare_mitigation_profiles(fabric, accelerators, hours, reference_date=REF_DATE)
+            rows = report["base_rate_sensitivity"]
+            self.assertEqual([r["case"] for r in rows], ["low", "default", "high"])
+            self.assertEqual([r["base_sdc_events_per_10k_gpu_hours"] for r in rows], [0.0051, 0.08, 0.16])
+            for row, expected in zip(rows, gains):
+                self.assertAlmostEqual(row["goodput_gain_pp"], expected, places=3)
+            self.assertEqual(rows[1]["goodput_gain_pp"], report["goodput_gain_pp"])
+
+        prior = report["priors"]["aegis_detected_sdc_incident_rate"]
+        assumption = report["assumptions"]["base_sdc_events_per_10k_gpu_hours"]
+        self.assertEqual(prior["evidence_class"], "EXTERNAL")
+        self.assertEqual(prior["value"], round(prior["incidents"] / prior["gpu_hours"] * 10_000, 4))
+        self.assertEqual(assumption["evidence_class"], "ASSUMPTION")
+        self.assertEqual(assumption["range"][0], prior["value"])
+        self.assertIn("no published basis", assumption["note"])
+
+    def test_base_rate_sensitivity_uses_scenario_inputs_but_not_the_requested_rate(self) -> None:
+        fabric = default_coherent_fabric()
+        default = compare_mitigation_profiles(fabric, 4096, 720.0, reference_date=REF_DATE)
+        rate_only = compare_mitigation_profiles(
+            fabric, 4096, 720.0, reference_date=REF_DATE, base_sdc_events_per_10k_gpu_hours=0.0051
+        )
+        self.assertEqual(rate_only["base_rate_sensitivity"], default["base_rate_sensitivity"])
+        self.assertEqual(rate_only["goodput_gain_pp"], default["base_rate_sensitivity"][0]["goodput_gain_pp"])
+        exhausted = compare_mitigation_profiles(
+            fabric, 16384, 720.0, reference_date=REF_DATE, straggler_rate_per_10k_gpu_hours=5.0
+        )
+        self.assertNotEqual(exhausted["base_rate_sensitivity"], default["base_rate_sensitivity"])
+        self.assertEqual(exhausted["base_rate_sensitivity"][1]["goodput_gain_pp"], exhausted["goodput_gain_pp"])
+
+    def test_unrepresentable_sensitivity_case_does_not_fail_the_request(self) -> None:
+        def gain(rate: float) -> float:
+            if rate > 0.08:
+                raise ValueError("not representable")
+            return 1.0
+
+        rows = _base_rate_sensitivity(gain)
+        self.assertEqual([r["goodput_gain_pp"] for r in rows], [1.0, 1.0, None])
+        self.assertEqual(rows[2]["unavailable_reason"], "not representable")
 
     def test_as_sdc_4_fabric_shape_and_bandwidth_adequacy_gate(self) -> None:
         base = default_coherent_fabric()

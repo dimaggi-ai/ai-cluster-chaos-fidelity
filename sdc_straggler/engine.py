@@ -24,7 +24,7 @@ from dataclasses import dataclass
 from decimal import Decimal
 from fractions import Fraction
 from types import MappingProxyType
-from typing import Any, Dict, Iterable, List, Optional, Sequence, Tuple, Union
+from typing import Any, Callable, Dict, Iterable, List, Optional, Sequence, Tuple, Union
 
 ALLOWED_EVIDENCE_CLASSES = frozenset({"EXTERNAL", "ASSUMPTION", "SIMULATED", "EMULATED-MEASURED"})
 
@@ -44,17 +44,30 @@ _PUBLISHED_SDC_PRIORS: Dict[str, Dict[str, Any]] = {
     "aegis_online_sensing_overhead": {
         "value": 0.0086,
         "evidence_class": "EXTERNAL",
-        "source": "AEGIS: Safeguarding LLM Training at Scale (USENIX OSDI 2026, 35M GPU-hours)",
+        "source": "Safeguarding LLM Training at Scale: Online SDC Detection and Insights from 35 Million GPU Hours (AEGIS, USENIX OSDI 2026)",
         "source_url": "https://www.usenix.org/conference/osdi26/presentation/lei",
         "source_revision": "USENIX OSDI 2026 presentation listing",
         "as_of": "2026-06-01",
         "measured_population": "Observed runtime overhead fraction of two-stage cSensor-cVerifier online SDC detection.",
         "note": "Directly supports modeled online sensing runtime overhead.",
     },
+    "aegis_detected_sdc_incident_rate": {
+        "value": 0.0051,
+        "units": "events_per_10k_gpu_hours",
+        "incidents": 18,
+        "gpu_hours": 35_000_000,
+        "evidence_class": "EXTERNAL",
+        "source": "Safeguarding LLM Training at Scale: Online SDC Detection and Insights from 35 Million GPU Hours (AEGIS, USENIX OSDI 2026)",
+        "source_url": "https://www.usenix.org/conference/osdi26/presentation/lei",
+        "source_revision": "USENIX OSDI 2026 presentation listing",
+        "as_of": "2026-06-01",
+        "measured_population": "SDC incidents detected in one production deployment: 18 in 35 million GPU-hours, rounded to 0.0051 per 10,000.",
+        "note": "Detected incidents only, so a lower bound for that fleet. Transfer to another fleet, or to a rate before burn-in, is an ASSUMPTION.",
+    },
     "sdchunter_synthetic_burnin_escape_floor": {
         "value": 0.60,
         "evidence_class": "EXTERNAL",
-        "source": "SDCHUNTER: Characterizing and Diagnosing SDC-Defective GPUs (USENIX OSDI 2026)",
+        "source": "SDCs in the Wild: Characterizing and Diagnosing SDC-Defective GPUs in Production LLM Training (SDCHunter, USENIX OSDI 2026)",
         "source_url": "https://www.usenix.org/conference/osdi26/presentation/zheng",
         "source_revision": "USENIX OSDI 2026 presentation listing",
         "as_of": "2026-06-01",
@@ -75,6 +88,13 @@ _PUBLISHED_SDC_PRIORS: Dict[str, Dict[str, Any]] = {
 
 # Internal canonical modelling and cross-population transfer assumptions (ASSUMPTION)
 _MODEL_ASSUMPTIONS: Dict[str, Dict[str, Any]] = {
+    "base_sdc_events_per_10k_gpu_hours": {
+        "value": DEFAULT_BASE_SDC_EVENTS_PER_10K_GPU_HOURS,
+        "range": [0.0051, 0.16],
+        "evidence_class": "ASSUMPTION",
+        "derived_from_prior": "aegis_detected_sdc_incident_rate",
+        "note": "Stress-case default with no published basis, about 16 times the AEGIS detected rate. The range runs from that rate to twice the default.",
+    },
     "synthetic_burnin_event_escape_multiplier": {
         "value": 0.60,
         "range": [0.40, 0.85],
@@ -613,6 +633,23 @@ def simulate_sdc_straggler_campaign(
     )
 
 
+def _base_rate_sensitivity(gain_at_rate: Callable[[float], float]) -> List[Dict[str, Any]]:
+    """Goodput gain at the low end, default and high end of the base SDC rate range."""
+    assumption = _MODEL_ASSUMPTIONS["base_sdc_events_per_10k_gpu_hours"]
+    low, high = assumption["range"]
+    rows: List[Dict[str, Any]] = []
+    for case, rate in (("low", low), ("default", assumption["value"]), ("high", high)):
+        row: Dict[str, Any] = {"case": case, "base_sdc_events_per_10k_gpu_hours": rate}
+        try:
+            row["goodput_gain_pp"] = gain_at_rate(rate)
+        except ValueError as exc:
+            # A valid requested scenario must not fail because another rate is not representable.
+            row["goodput_gain_pp"] = None
+            row["unavailable_reason"] = str(exc)
+        rows.append(row)
+    return rows
+
+
 def compare_mitigation_profiles(
     profile: FabricProfile,
     accelerators: int,
@@ -625,41 +662,51 @@ def compare_mitigation_profiles(
     hourly_cost_per_accelerator_usd: Any = _UNSET,
 ) -> Dict[str, Any]:
     """Compare naive synthetic burn-in + NaN-only baseline against replay + online cSensor + localized recompute."""
-    baseline = simulate_sdc_straggler_campaign(
-        profile=profile,
-        accelerators=accelerators,
-        run_hours=run_hours,
-        base_sdc_events_per_10k_gpu_hours=base_sdc_events_per_10k_gpu_hours,
-        straggler_rate_per_10k_gpu_hours=straggler_rate_per_10k_gpu_hours,
-        hourly_cost_per_accelerator_usd=hourly_cost_per_accelerator_usd,
-        screening_mode="synthetic_burnin",
-        detection_mode="nan_only",
-        recovery_mode="global_checkpoint",
-        reference_date=reference_date,
-        min_scale_up_bw_gbps_unidirectional=min_scale_up_bw_gbps_unidirectional,
-        min_scale_out_bw_gbps=min_scale_out_bw_gbps,
-    )
-    hardened = simulate_sdc_straggler_campaign(
-        profile=profile,
-        accelerators=accelerators,
-        run_hours=run_hours,
-        base_sdc_events_per_10k_gpu_hours=base_sdc_events_per_10k_gpu_hours,
-        straggler_rate_per_10k_gpu_hours=straggler_rate_per_10k_gpu_hours,
-        hourly_cost_per_accelerator_usd=hourly_cost_per_accelerator_usd,
-        screening_mode="workload_replay",
-        detection_mode="online_csensor_cverifier",
-        recovery_mode="localized_step_recompute",
-        reference_date=reference_date,
-        min_scale_up_bw_gbps_unidirectional=min_scale_up_bw_gbps_unidirectional,
-        min_scale_out_bw_gbps=min_scale_out_bw_gbps,
-    )
+
+    def run_both(base_rate: Any) -> Tuple[SdcChaosResult, SdcChaosResult]:
+        baseline = simulate_sdc_straggler_campaign(
+            profile=profile,
+            accelerators=accelerators,
+            run_hours=run_hours,
+            base_sdc_events_per_10k_gpu_hours=base_rate,
+            straggler_rate_per_10k_gpu_hours=straggler_rate_per_10k_gpu_hours,
+            hourly_cost_per_accelerator_usd=hourly_cost_per_accelerator_usd,
+            screening_mode="synthetic_burnin",
+            detection_mode="nan_only",
+            recovery_mode="global_checkpoint",
+            reference_date=reference_date,
+            min_scale_up_bw_gbps_unidirectional=min_scale_up_bw_gbps_unidirectional,
+            min_scale_out_bw_gbps=min_scale_out_bw_gbps,
+        )
+        hardened = simulate_sdc_straggler_campaign(
+            profile=profile,
+            accelerators=accelerators,
+            run_hours=run_hours,
+            base_sdc_events_per_10k_gpu_hours=base_rate,
+            straggler_rate_per_10k_gpu_hours=straggler_rate_per_10k_gpu_hours,
+            hourly_cost_per_accelerator_usd=hourly_cost_per_accelerator_usd,
+            screening_mode="workload_replay",
+            detection_mode="online_csensor_cverifier",
+            recovery_mode="localized_step_recompute",
+            reference_date=reference_date,
+            min_scale_up_bw_gbps_unidirectional=min_scale_up_bw_gbps_unidirectional,
+            min_scale_out_bw_gbps=min_scale_out_bw_gbps,
+        )
+        return baseline, hardened
+
+    def gain_pp(pair: Tuple[SdcChaosResult, SdcChaosResult]) -> float:
+        base, hard = pair
+        return round((hard.effective_goodput_ratio - base.effective_goodput_ratio) * 100.0, 3)
+
+    baseline, hardened = run_both(base_sdc_events_per_10k_gpu_hours)
     return {
         "schema_version": "sdc-mitigation-comparison/v1",
         "evidence_class": "SIMULATED",
         "baseline": baseline.to_dict(),
         "hardened": hardened.to_dict(),
         "recovered_useful_accelerator_hours": round(hardened.useful_accelerator_hours - baseline.useful_accelerator_hours, 2),
-        "goodput_gain_pp": round((hardened.effective_goodput_ratio - baseline.effective_goodput_ratio) * 100.0, 3),
+        "goodput_gain_pp": gain_pp((baseline, hardened)),
+        "base_rate_sensitivity": _base_rate_sensitivity(lambda rate: gain_pp(run_both(rate))),
         "priors": copy.deepcopy(_PUBLISHED_SDC_PRIORS),
         "assumptions": copy.deepcopy(_MODEL_ASSUMPTIONS),
     }

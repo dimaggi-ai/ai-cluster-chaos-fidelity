@@ -31,14 +31,34 @@ corruption only. The model adds sensing, detected-event recovery and straggler
 losses separately and caps total loss at the raw hours. It assigns no time
 or monetary cost to workload replay screening.
 
-| Simulated example, 16,384 accelerators | Baseline share under corruption | Goodput gain from mitigation |
-|---|---:|---:|
-| 1 hour | 3.79% | 2.897 percentage points |
-| 24 hours | 53.50% | 51.266 percentage points |
-| 720 hours | 74.64% | 71.598 percentage points |
+### The result depends on the base corruption rate
 
-These figures use the default fabric and rates. Change `--hours` in the
-comparison command to reproduce each row.
+The default of `0.08` events per 10,000 GPU-hours is a stress case with no
+published basis. AEGIS detected 18 incidents in 35 million GPU-hours, about
+`0.0051` per 10,000, so the default is about 16 times higher. The AEGIS figure
+counts detected incidents in one fleet. It is a lower bound there and may not
+transfer to another fleet.
+
+| Simulated example | Gain at 0.0051 (AEGIS detected) | Gain at 0.08 (default) | Gain at 0.16 (twice default) |
+|---|---:|---:|---:|
+| 4,096 accelerators, 720 hours | 1.286 | 27.795 | 47.858 |
+| 16,384 accelerators, 1 hour | -0.615 | 2.897 | 6.464 |
+| 16,384 accelerators, 24 hours | 4.440 | 51.266 | 69.759 |
+| 16,384 accelerators, 720 hours | 7.440 | 71.598 | 88.068 |
+
+Gains are percentage points of goodput with the default fabric. A negative
+gain means mitigation costs more than it saves: at the AEGIS rate, a 1-hour run
+loses more to online sensing than it recovers. Do not quote the default column
+without the AEGIS column.
+
+Every comparison report repeats
+these three cases for its own inputs under `base_rate_sensitivity`. Change
+`--accelerators` and `--hours` in the comparison command to reproduce a row.
+The other assumptions stay at their defaults, so this is not a full
+uncertainty range.
+
+At the default rate, the baseline share of hours under corruption at 16,384
+accelerators is 3.79% for 1 hour, 53.50% for 24 hours and 74.64% for 720 hours.
 
 ### Bandwidth and collective assumptions
 
@@ -90,6 +110,7 @@ Campaigns reject non-finite results and positive hour denominators that would di
 - **Strict provenance validation:** Every fabric `DatedValue` requires a canonical `YYYY-MM-DD` calendar date (not week dates or future dates), non-empty source string, and an allowed `evidence_class` (`EXTERNAL`, `ASSUMPTION`, `SIMULATED`, or `EMULATED-MEASURED`).
 - **`EXTERNAL`:** Published 2026 empirical priors with explicit source revisions and population scope:
   - AEGIS (USENIX OSDI 2026): `0.86%` observed online two-stage sensing runtime overhead.
+  - AEGIS, detected incidents: 18 in 35 million GPU-hours, about `0.0051` per 10,000 (one fleet, lower bound).
   - SDCHUNTER (USENIX OSDI 2026): `>60%` defective-device miss fraction under synthetic microbenchmark burn-in (device population, not directly a fleet event multiplier).
   - GPU Error Pattern Study (`arXiv:2605.04213v1`, submitted `2026-05-05`): `1.01%` share of simulated SDC outcomes manifesting as NaN/Inf (simulator outcome population, not directly measured production detector recall).
 - **`ASSUMPTION`:** Cross-population transfer parameters (mapping the external device miss floor to `synthetic_burnin_event_escape_multiplier` and the external NaN/Inf outcome share to `nan_only_detector_recall`), workload-replay escape rate, sensing recall, and rollback wall-hours carry explicit sensitivity ranges.
