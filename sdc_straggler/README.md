@@ -46,6 +46,14 @@ transfer to another fleet.
 | 16,384 accelerators, 24 hours | 4.440 | 51.266 | 69.759 |
 | 16,384 accelerators, 720 hours | 7.440 | 71.598 | 88.068 |
 
+[AEGIS §7.3](https://www.usenix.org/system/files/osdi26-lei.pdf) reports that
+all GPUs underwent stress testing before training. The table uses the detected
+rate **after screening** as an input **before burn-in**. If the baseline's
+assumed 60% event escape rate applied to that screening, an illustrative input of
+`0.0051 / 0.60 = 0.0085` events per 10,000 GPU-hours would yield `SIMULATED`
+goodput gains over 720 hours of 2.690 percentage points at 4,096 accelerators
+and 12.570 at 16,384.
+
 Gains are percentage points of goodput with the default fabric. A negative
 gain means mitigation costs more than it saves: at the AEGIS rate, a 1-hour run
 loses more to online sensing than it recovers. Do not quote the default column
