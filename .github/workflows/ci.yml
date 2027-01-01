@@ -2,11 +2,16 @@ name: ci
 on:
   push:
   pull_request:
+permissions:
+  contents: read
+
 jobs:
   lint:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
       - uses: actions/setup-python@v5
         with:
           python-version: "3.11"
@@ -31,3 +36,5 @@ jobs:
           python3 -m unittest discover -s sdc_straggler -p 'test_*.py' -v
           python3 -m sdc_straggler.cli demo > /dev/null
           python3 -m sdc_straggler.cli compare --accelerators 16384 --hours 720 > /dev/null
+      - name: Run static CI guardrails (DG001-DG011)
+        run: python3 -B -W error tools/ci_guardrails.py --root . --source-dirs sdc_straggler,drills,tools --typed-dirs sdc_straggler && python3 -B -W error tools/test_ci_guardrails.py
