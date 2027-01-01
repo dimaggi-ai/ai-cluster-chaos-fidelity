@@ -382,6 +382,27 @@ class TestSdcStraggler(unittest.TestCase):
             )
             self.assertAlmostEqual(result.recovery_rollback_hours, result.detected_sdc_events * 1.25 * multiplier * 4096)
 
+    def test_both_profiles_honor_custom_workload_bandwidth_floors(self) -> None:
+        fabric = default_coherent_fabric()
+        for field, floor in (
+            ("scale_out_bw_gbps", 325.0),
+            ("scale_out_bw_gbps", 75.0),
+            ("scale_up_bw_gbps_unidirectional", 2400.0),
+            ("scale_up_bw_gbps_unidirectional", 1200.0),
+        ):
+            with self.subTest(field=field, floor=floor):
+                key = f"min_{field}"
+                requested = {key: floor}
+                bandwidth = DatedValue(floor, "test", "2026-01-01", "ASSUMPTION")
+                at_floor = replace(fabric, **{field: bandwidth})
+                below = replace(fabric, **{field: replace(bandwidth, value=floor - 1)})
+                with self.assertRaisesRegex(ValueError, field):
+                    compare_mitigation_profiles(below, 4096, 720, reference_date=REF_DATE, **requested)
+
+                report = compare_mitigation_profiles(at_floor, 4096, 720, reference_date=REF_DATE, **requested)
+                for arm in ("baseline", "hardened"):
+                    self.assertEqual(report[arm]["bandwidth_qualification"][key], floor, arm)
+
     def test_base_rate_is_sourced_and_reported_at_both_ends(self) -> None:
         fabric = default_coherent_fabric()
         for accelerators, hours, gains in (
@@ -405,6 +426,15 @@ class TestSdcStraggler(unittest.TestCase):
         self.assertEqual(assumption["evidence_class"], "ASSUMPTION")
         self.assertEqual(assumption["range"][0], prior["value"])
         self.assertIn("no published basis", assumption["note"])
+
+    def test_illustrative_gain_if_screening_matches_baseline_burnin(self) -> None:
+        for count, gain in ((4096, 2.690), (16384, 12.570)):
+            with self.subTest(accelerators=count):
+                report = compare_mitigation_profiles(
+                    default_coherent_fabric(), count, 720, reference_date=REF_DATE,
+                    base_sdc_events_per_10k_gpu_hours=0.0051 / 0.60,
+                )
+                self.assertEqual(report["goodput_gain_pp"], gain)
 
     def test_base_rate_sensitivity_uses_scenario_inputs_but_not_the_requested_rate(self) -> None:
         fabric = default_coherent_fabric()
